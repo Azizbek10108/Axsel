@@ -27,24 +27,36 @@ from defusedxml import ElementTree as ET
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 
 logging.basicConfig(level=logging.INFO)
+# httpx INFO darajada URL'ni (ichida bot tokeni bor) logga yozadi - o'chirib qo'yamiz
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 log = logging.getLogger("axsel")
 
 # ======================= Sozlamalar (Render -> Environment Variables) =======================
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-DB_URL = os.environ["DATABASE_URL"]  # Neon connection string
-GROQ_KEY = os.environ["GROQ_API_KEY"]
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+def _clean(v):
+    """Kalit oldidan/keyin tasodifan qolgan bo'sh joy va qo'shtirnoqlarni olib tashlaydi."""
+    return (v or "").strip().strip("\"'").strip()
+
+
+BOT_TOKEN = _clean(os.environ["TELEGRAM_BOT_TOKEN"])
+DB_URL = _clean(os.environ["DATABASE_URL"])  # Neon connection string
+GROQ_KEY = _clean(os.environ["GROQ_API_KEY"])
+# Groq modellari tez o'chiriladi (llama-3.3-70b-versatile 2026-08-16 da o'chirilgan). Vergul bilan
+# bir nechta yozish mumkin: birinchisi ishlamasa, keyingisi sinaladi.
+GROQ_MODELS = [m.strip() for m in os.environ.get(
+    "GROQ_MODEL", "openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.6-27b").split(",") if m.strip()]
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-large-v3-turbo")
 # Rasm tushunadigan modellar tez o'zgaradi: Groq hujjatidan hozirgi nomni tekshiring
-GROQ_VISION_MODEL = os.environ.get("GROQ_VISION_MODEL", "qwen/qwen3.6-27b")
+GROQ_VISION_MODELS = [m.strip() for m in os.environ.get(
+    "GROQ_VISION_MODEL", "qwen/qwen3.6-27b").split(",") if m.strip()]
 MISTRAL_VISION_MODEL = os.environ.get("MISTRAL_VISION_MODEL", "mistral-small-latest")
 
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")  # faqat A-Z a-z 0-9 _ -
 PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL", "")).rstrip("/")
 ALLOWED = {int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x}
 
-TAVILY_KEY = os.environ.get("TAVILY_API_KEY", "")
-FIRECRAWL_KEY = os.environ.get("FIRECRAWL_API_KEY", "")
+TAVILY_KEY = _clean(os.environ.get("TAVILY_API_KEY"))
+FIRECRAWL_KEY = _clean(os.environ.get("FIRECRAWL_API_KEY"))
 # Vikipediya talabi: aloqa ma'lumoti bor User-Agent (o'zingizning emailingizni yozing)
 WIKI_UA = os.environ.get("WIKI_USER_AGENT", "AxselBot/3.0 (shaxsiy bot; email-ni WIKI_USER_AGENT'ga yozing)")
 
@@ -69,21 +81,29 @@ MAX_PAGE_CHARS = 12_000
 TG = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 # LLM provayderlar: birinchisi asosiy, qolganlari zaxira (kalit bo'lsagina)
-PROVIDERS = [("groq", "https://api.groq.com/openai/v1", GROQ_KEY, GROQ_MODEL)]
-VISION_PROVIDERS = [("groq", "https://api.groq.com/openai/v1", GROQ_KEY, GROQ_VISION_MODEL)]
+PROVIDERS = [("groq", "https://api.groq.com/openai/v1", GROQ_KEY, m) for m in GROQ_MODELS]
+VISION_PROVIDERS = [("groq", "https://api.groq.com/openai/v1", GROQ_KEY, m) for m in GROQ_VISION_MODELS]
 if os.environ.get("MISTRAL_API_KEY"):
     PROVIDERS.append(
-        ("mistral", "https://api.mistral.ai/v1", os.environ["MISTRAL_API_KEY"],
+        ("mistral", "https://api.mistral.ai/v1", _clean(os.environ["MISTRAL_API_KEY"]),
          os.environ.get("MISTRAL_MODEL", "mistral-small-latest"))
     )
     VISION_PROVIDERS.append(
-        ("mistral", "https://api.mistral.ai/v1", os.environ["MISTRAL_API_KEY"], MISTRAL_VISION_MODEL)
+        ("mistral", "https://api.mistral.ai/v1", _clean(os.environ["MISTRAL_API_KEY"]), MISTRAL_VISION_MODEL)
     )
-if os.environ.get("CEREBRAS_API_KEY"):
+if os.environ.get("CLOUDFLARE_ACCOUNT_ID") and os.environ.get("CLOUDFLARE_API_TOKEN"):
     PROVIDERS.append(
-        ("cerebras", "https://api.cerebras.ai/v1", os.environ["CEREBRAS_API_KEY"],
-         os.environ.get("CEREBRAS_MODEL", "qwen-3-32b"))
+        ("cloudflare",
+         f"https://api.cloudflare.com/client/v4/accounts/{_clean(os.environ['CLOUDFLARE_ACCOUNT_ID'])}/ai/v1",
+         _clean(os.environ["CLOUDFLARE_API_TOKEN"]),
+         os.environ.get("CLOUDFLARE_MODEL", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"))
     )
+if os.environ.get("OPENROUTER_API_KEY"):
+    # "openrouter/free" - bepul modellardan birini o'zi tanlaydigan marshrutizator (modellar tez o'zgaradi)
+    _or = ("openrouter", "https://openrouter.ai/api/v1", _clean(os.environ["OPENROUTER_API_KEY"]),
+           os.environ.get("OPENROUTER_MODEL", "openrouter/free"))
+    PROVIDERS.append(_or)
+    VISION_PROVIDERS.append(_or)  # oxirgi zaxira: rasm bo'lsa ham urinib ko'radi
 
 BASE_PROMPT = (
     "Sen Axsel (to'liq nomi Axsel Nova) - foydalanuvchining shaxsiy yordamchisisan. "
@@ -405,25 +425,54 @@ async def maybe_greet(chat_id, via_voice=False):
 
 
 # ======================= LLM (zaxira provayderlar bilan) =======================
-async def llm(messages, max_tokens=1024, temperature=0.6):
-    last = None
-    for name, base, key, model in PROVIDERS:
+def clean_llm_text(text):
+    """Ba'zi "fikrlovchi" modellar javobga <think>...</think> qo'shadi - olib tashlaymiz."""
+    return re.sub(r"(?s)<think>.*?</think>", "", text or "").strip()
+
+
+def chat_body(name, model, messages, temperature, max_tokens):
+    body = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+    if name == "groq" and model.startswith("openai/gpt-oss"):
+        body["reasoning_effort"] = "low"  # fikrlash tokenlari javobni siqib qo'ymasin
+    return body
+
+
+def http_error_text(name, model, r):
+    detail = ""
+    try:
+        err = r.json().get("error")
+        detail = (err.get("message") if isinstance(err, dict) else str(err or ""))[:90]
+    except Exception:
+        pass
+    return f"{name}/{model}: {r.status_code} {detail}".strip()
+
+
+async def chat_call(providers, make_body):
+    """Provayderlarni ketma-ket sinaydi; hammasi yiqilsa, HAR BIRINING xatosini yozadi."""
+    errors = []
+    for name, base, key, model in providers:
         try:
             r = await http.post(
                 f"{base}/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
-                json={"model": model, "messages": messages,
-                      "temperature": temperature, "max_tokens": max_tokens},
+                json=make_body(name, model),
             )
-            if r.status_code == 429 or r.status_code >= 500:
-                last = f"{name}: {r.status_code}"
+            if r.status_code >= 400:
+                errors.append(http_error_text(name, model, r))
+                log.warning("provayder xatosi: %s", errors[-1])
                 continue
-            r.raise_for_status()
-            return r.json()["choices"][0]["message"]["content"].strip()
-        except (httpx.HTTPError, KeyError, ValueError) as e:
-            last = f"{name}: {e}"
-            log.warning("provayder xatosi: %s", last)
-    raise RuntimeError(f"barcha provayderlar band ({last})")
+            text = clean_llm_text(r.json()["choices"][0]["message"].get("content"))
+            if text:
+                return text
+            errors.append(f"{name}/{model}: bo'sh javob")
+        except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
+            errors.append(f"{name}/{model}: {type(e).__name__}")
+            log.warning("provayder xatosi: %s", errors[-1])
+    raise RuntimeError("; ".join(errors) or "hech qanday provayder sozlanmagan")
+
+
+async def llm(messages, max_tokens=1024, temperature=0.6):
+    return await chat_call(PROVIDERS, lambda n, m: chat_body(n, m, messages, temperature, max_tokens))
 
 
 async def vision(image_bytes, mime, prompt):
@@ -435,23 +484,10 @@ async def vision(image_bytes, mime, prompt):
             {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
         ]},
     ]
-    last = None
-    for name, base, key, model in VISION_PROVIDERS:
-        try:
-            r = await http.post(
-                f"{base}/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
-                json={"model": model, "messages": messages, "temperature": 0.4, "max_tokens": 900},
-            )
-            if r.status_code == 429 or r.status_code >= 500:
-                last = f"{name}: {r.status_code}"
-                continue
-            r.raise_for_status()
-            return r.json()["choices"][0]["message"]["content"].strip()
-        except (httpx.HTTPError, KeyError, ValueError) as e:
-            last = f"{name}: {e}"
-            log.warning("vision xatosi: %s", last)
-    raise RuntimeError(f"rasm tahlili ishlamadi ({last}); GROQ_VISION_MODEL nomini tekshiring")
+    return await chat_call(
+        VISION_PROVIDERS,
+        lambda n, m: {"model": m, "messages": messages, "temperature": 0.4, "max_tokens": 900},
+    )
 
 
 async def whisper_bytes(data, filename, mime):
@@ -1128,6 +1164,10 @@ async def handle_update(update):
             await send(chat_id, "Matn, ovoz, rasm va qisqa videoni tushunaman.")
             return
         await process_text(chat_id, text, via_voice)
+    except RuntimeError as e:  # barcha LLM provayderlar javob bermadi
+        log.error("LLM xatosi: %s", e)
+        await send(chat_id, f"AI provayderlar javob bermadi.\nSabab: {str(e)[:700]}\n"
+                            "(Odatda: kalit noto'g'ri yoki model o'chirilgan - Environment Variables'ni tekshiring.)")
     except Exception:
         log.exception("update xatosi")
         await send(chat_id, "Xatolik yuz berdi yoki bepul limit band. Birozdan keyin qayta urinib ko'ring.")
